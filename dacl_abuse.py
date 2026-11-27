@@ -5,7 +5,7 @@ from impacket.ldap import ldapasn1 as ldapasn1_impacket
 from impacket.uuid import bin_to_string
 from nxc.helpers.misc import CATEGORY
 from nxc.helpers.msada_guids import SCHEMA_OBJECTS, EXTENDED_RIGHTS
-from nxc.parsers.ldap_results import parse_result_attributes
+from nxc.parsers.ldap_results import parse_result_attributes, sid_to_str
 from ldap3.protocol.microsoft import security_descriptor_control
 
 OBJECT_TYPES_GUID = {}
@@ -245,9 +245,13 @@ class NXCModule:
         """
         TARGET_TYPE     Object types to scan: all, user, computer, group, domain, gpo, ou (default: all)
         PRINCIPAL       Override the principal to check (default: authenticated user). Specify a sAMAccountName.
+        GROUPS          Additional group sAMAccountNames to include, comma-separated. Use for ESC13/PAC-injected group memberships.
+        OID_GROUPS      Auto-detect OID-to-group linked groups from ADCS config (ESC13). Set to true to enable (default: true).
         """
         self.target_type = module_options.get("TARGET_TYPE", "all").lower()
         self.principal_override = module_options.get("PRINCIPAL", None)
+        self.extra_groups = [g.strip() for g in module_options.get("GROUPS", "").split(",") if g.strip()]
+        self.oid_groups = module_options.get("OID_GROUPS", "true").lower() != "false"
 
     def on_login(self, context, connection):
         self.context = context
@@ -264,6 +268,13 @@ class NXCModule:
         if not principal_sids:
             context.log.fail(f"Could not resolve SIDs for principal: {principal_name}")
             return
+
+        for group_name in self.extra_groups:
+            self._resolve_group_sid(group_name, principal_sids)
+
+        if self.oid_groups:
+            oid_sids = self._get_oid_linked_groups()
+            principal_sids.update(oid_sids)
 
         context.log.info(f"Principal resolves to {len(principal_sids)} SIDs (user + group memberships)")
 
@@ -299,7 +310,8 @@ class NXCModule:
 
             user_dn = entry.get("distinguishedName")
             if "objectSid" in entry:
-                user_sid = entry["objectSid"]
+                raw_sid = entry["objectSid"]
+                user_sid = sid_to_str(raw_sid) if isinstance(raw_sid, bytes) else raw_sid
                 sids.add(user_sid)
                 self.context.log.debug(f"User SID: {user_sid}")
 
@@ -311,21 +323,25 @@ class NXCModule:
                         searchFilter="(objectClass=*)",
                         attributes=["tokenGroups"],
                     )
-                    tg_parsed = parse_result_attributes(tg_resp)
-                    if tg_parsed and "tokenGroups" in tg_parsed[0]:
-                        token_groups = tg_parsed[0]["tokenGroups"]
-                        if isinstance(token_groups, list):
-                            for g in token_groups:
-                                sids.add(g)
-                        else:
-                            sids.add(token_groups)
-                        self.context.log.debug(f"Resolved {len(sids) - 1} group SIDs via tokenGroups")
+                    for entry in tg_resp:
+                        if not isinstance(entry, ldapasn1_impacket.SearchResultEntry):
+                            continue
+                        for attribute in entry["attributes"]:
+                            if str(attribute["type"]) == "tokenGroups":
+                                for val in attribute["vals"].components:
+                                    sid_str = sid_to_str(val.__bytes__())
+                                    sids.add(sid_str)
+                                    self.context.log.debug(f"  tokenGroup SID: {sid_str}")
+                    self.context.log.debug(f"Resolved {len(sids) - 1} group SIDs via tokenGroups")
                 except Exception as e:
                     self.context.log.debug(f"tokenGroups lookup failed, falling back to memberOf: {e}")
                     self._fallback_group_sids(principal_name, sids)
 
             sids.add("S-1-1-0")
             sids.add("S-1-5-11")
+
+            for s in sorted(sids):
+                self.context.log.debug(f"  Principal SID: {s}")
 
         except Exception as e:
             self.context.log.debug(f"Error resolving principal SIDs: {e}")
@@ -352,11 +368,64 @@ class NXCModule:
                     )
                     gparsed = parse_result_attributes(gresp)
                     if gparsed and "objectSid" in gparsed[0]:
-                        sids.add(gparsed[0]["objectSid"])
+                        raw_sid = gparsed[0]["objectSid"]
+                        sids.add(sid_to_str(raw_sid) if isinstance(raw_sid, bytes) else raw_sid)
                 except Exception:
                     pass
         except Exception as e:
             self.context.log.debug(f"Fallback group resolution failed: {e}")
+
+    def _resolve_group_sid(self, group_name, sids):
+        try:
+            resp = self.connection.search(
+                searchFilter=f"(sAMAccountName={group_name})",
+                attributes=["objectSid"],
+            )
+            parsed = parse_result_attributes(resp)
+            if parsed and "objectSid" in parsed[0]:
+                raw_sid = parsed[0]["objectSid"]
+                group_sid = sid_to_str(raw_sid) if isinstance(raw_sid, bytes) else raw_sid
+                sids.add(group_sid)
+                self.context.log.display(f"Added extra group: {group_name} -> {group_sid}")
+            else:
+                self.context.log.fail(f"Could not resolve extra group: {group_name}")
+        except Exception as e:
+            self.context.log.debug(f"Error resolving extra group {group_name}: {e}")
+
+    def _get_oid_linked_groups(self):
+        """Auto-detect groups linked via OID-to-group mapping (ESC13 issuance policies)."""
+        sids = set()
+        try:
+            base_dn = self.connection.baseDN if hasattr(self.connection, 'baseDN') else self.connection._baseDN
+            config_dn = f"CN=Configuration,{base_dn}"
+            resp = self.connection.search(
+                searchFilter="(&(objectClass=msPKI-Enterprise-Oid)(msDS-OIDToGroupLink=*))",
+                attributes=["displayName", "cn", "msDS-OIDToGroupLink"],
+                baseDN=config_dn,
+            )
+            parsed = parse_result_attributes(resp)
+            for entry in parsed:
+                group_dn = entry.get("msDS-OIDToGroupLink")
+                if not group_dn:
+                    continue
+                oid_name = entry.get("displayName", entry.get("cn", "unknown"))
+                try:
+                    gresp = self.connection.search(
+                        searchFilter=f"(distinguishedName={group_dn})",
+                        attributes=["objectSid", "sAMAccountName"],
+                    )
+                    gparsed = parse_result_attributes(gresp)
+                    if gparsed and "objectSid" in gparsed[0]:
+                        raw_sid = gparsed[0]["objectSid"]
+                        group_sid = sid_to_str(raw_sid) if isinstance(raw_sid, bytes) else raw_sid
+                        group_name = gparsed[0].get("sAMAccountName", group_dn)
+                        sids.add(group_sid)
+                        self.context.log.highlight(f"OID-linked group (ESC13): {oid_name} -> {group_name} ({group_sid})")
+                except Exception:
+                    pass
+        except Exception as e:
+            self.context.log.debug(f"OID-linked group enumeration failed: {e}")
+        return sids
 
     def _scan_object_type(self, obj_type, principal_sids):
         findings = []
@@ -374,6 +443,8 @@ class NXCModule:
             return findings
 
         parsed = parse_result_attributes(resp)
+        obj_count = len(parsed)
+        sd_count = 0
         seen_targets = {}
         for entry in parsed:
             dn = entry.get("distinguishedName", "UNKNOWN")
@@ -381,6 +452,7 @@ class NXCModule:
             sd_raw = entry.get("nTSecurityDescriptor")
             if not sd_raw:
                 continue
+            sd_count += 1
 
             try:
                 sd = ldaptypes.SR_SECURITY_DESCRIPTOR(data=sd_raw)
@@ -404,6 +476,8 @@ class NXCModule:
                         continue
                     seen_targets[sam].update(new_rights)
                     findings.append((sam, dn, obj_type, new_rights))
+
+        self.context.log.debug(f"  {obj_type}: {obj_count} objects, {sd_count} with security descriptors, {len(findings)} abusable")
 
         for sam, dn, otype, rights in findings:
             rights_str = ", ".join(sorted(rights))
